@@ -118,14 +118,19 @@ def review_with_opencode(repo_dir: Path, diff_path: str, model: str) -> str:
         f"Repository: {os.environ.get('GITHUB_REPOSITORY', 'unknown')}\n"
         f"PR #{os.environ.get('PR_NUMBER', 'n/a')}: {os.environ.get('PR_TITLE', '')}\n"
     )
-    prompt = f"{REVIEW_PROMPT}\n\n---\n{pr_context}"
+    # Inline the diff into the prompt rather than using opencode's --file flag,
+    # which is variadic and would swallow the prompt as another file argument.
+    diff_text = Path(diff_path).read_text()
+    prompt = (
+        f"{REVIEW_PROMPT}\n\n---\n{pr_context}\n"
+        f"Unified diff to review:\n\n```diff\n{diff_text}\n```\n"
+    )
     timeout = int(os.environ.get("OPENCODE_TIMEOUT", "900"))
 
     cmd = [
         "opencode", "run",
         "--agent", "plan",       # read-only agent: it can read the repo but never edit.
         "--model", model,
-        "--file", diff_path,     # attach the diff as the primary review target.
         prompt,
     ]
     res = run(cmd, cwd=str(repo_dir), timeout=timeout)
