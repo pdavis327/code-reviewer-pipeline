@@ -1,0 +1,13 @@
+{
+  "action": "opened",
+  "number": 1,
+  "pull_request": {
+    "title": "Add input validation to login handler",
+    "head": { "sha": "REPLACE_WITH_HEAD_SHA" },
+    "base": { "sha": "REPLACE_WITH_BASE_SHA" }
+  },
+  "repository": {
+    "full_name": "your-org/your-repo",
+    "clone_url": "https://github.com/your-org/your-repo.git"
+  }
+}

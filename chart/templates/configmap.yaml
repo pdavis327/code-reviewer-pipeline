@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "crp.configMapName" . }}
+  labels:
+    {{- include "crp.labels" . | nindent 4 }}
+data:
+  # Non-secret config shared by the listener and (via envFrom) every worker Job.
+  GITHUB_API_URL: {{ .Values.config.github.apiUrl | quote }}
+  LLM_PROVIDER_ID: {{ .Values.config.llm.providerId | quote }}
+  LLM_BASE_URL: {{ .Values.config.llm.baseUrl | quote }}
+  LLM_MODEL_ID: {{ .Values.config.llm.modelId | quote }}

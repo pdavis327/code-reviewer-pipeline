@@ -1,0 +1,37 @@
+# Worker image: runs opencode headlessly to review a PR diff.
+# Node base because opencode is distributed via npm and loads its AI-SDK
+# provider adapters through the Node toolchain at runtime.
+FROM node:20-bookworm-slim
+
+# Python (for the worker entrypoint) + git (for cloning the PR).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-venv git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the opencode CLI. Pin OPENCODE_VERSION for reproducible demos.
+ARG OPENCODE_VERSION=latest
+RUN npm install -g opencode-ai@${OPENCODE_VERSION} && opencode --version
+
+# Isolated venv for Python deps (Debian Bookworm is PEP 668 / externally managed).
+ENV VIRTUAL_ENV=/opt/venv PATH="/opt/venv/bin:${PATH}"
+RUN python3 -m venv "${VIRTUAL_ENV}"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+WORKDIR /app
+COPY src/ ./src/
+
+# OpenShift runs containers with an arbitrary non-root UID that belongs to the
+# root group (GID 0). Point HOME/XDG at a group-writable dir so opencode can
+# write its config, cache and provider downloads regardless of the assigned UID.
+ENV HOME=/home/opencode \
+    XDG_CONFIG_HOME=/home/opencode/.config \
+    XDG_DATA_HOME=/home/opencode/.local/share \
+    XDG_CACHE_HOME=/home/opencode/.cache
+RUN mkdir -p /home/opencode /outputs \
+    && chgrp -R 0 /home/opencode /outputs /app \
+    && chmod -R g=u /home/opencode /outputs /app
+
+USER 1001
+
+CMD ["python", "-m", "src.worker"]

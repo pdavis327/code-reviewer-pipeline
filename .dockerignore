@@ -1,0 +1,11 @@
+.git
+.gitignore
+*.md
+chart/
+deploy/
+scripts/
+Makefile
+__pycache__/
+*.pyc
+.venv/
+venv/

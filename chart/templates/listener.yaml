@@ -1,0 +1,88 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "crp.fullname" . }}-listener
+  labels:
+    {{- include "crp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: listener
+spec:
+  replicas: {{ .Values.listener.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "crp.name" . }}
+      app.kubernetes.io/component: listener
+  template:
+    metadata:
+      labels:
+        {{- include "crp.labels" . | nindent 8 }}
+        app.kubernetes.io/component: listener
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: listener
+          image: "{{ .Values.listener.image.repository }}:{{ .Values.listener.image.tag }}"
+          imagePullPolicy: {{ .Values.listener.image.pullPolicy }}
+          ports:
+            - containerPort: 8080
+          env:
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: WORKER_IMAGE
+              value: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
+            - name: APP_CONFIGMAP
+              value: {{ include "crp.configMapName" . }}
+            - name: APP_SECRET
+              value: {{ include "crp.secretName" . }}
+            - name: SERVICE_ACCOUNT
+              value: {{ .Values.serviceAccount.name }}
+            - name: HANDLE_PUSH_EVENTS
+              value: {{ .Values.config.handlePushEvents | quote }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "crp.configMapName" . }}
+            - secretRef:
+                name: {{ include "crp.secretName" . }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            {{- toYaml .Values.listener.resources | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "crp.fullname" . }}-listener
+  labels:
+    {{- include "crp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: listener
+spec:
+  selector:
+    app.kubernetes.io/name: {{ include "crp.name" . }}
+    app.kubernetes.io/component: listener
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+  type: ClusterIP

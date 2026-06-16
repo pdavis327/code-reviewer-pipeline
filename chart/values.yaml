@@ -1,0 +1,59 @@
+# Default values for the code-reviewer-pipeline chart.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Container images. Point these at your registry (e.g. an OpenShift internal
+# registry route or quay.io) after building Dockerfile.listener / Dockerfile.worker.
+listener:
+  image:
+    repository: image-registry.openshift-image-registry.svc:5000/code-reviewer/code-reviewer-listener
+    tag: latest
+    pullPolicy: Always
+  replicas: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+worker:
+  image:
+    repository: image-registry.openshift-image-registry.svc:5000/code-reviewer/code-reviewer-worker
+    tag: latest
+
+# Behaviour
+config:
+  # Review push events too, not just pull requests.
+  handlePushEvents: false
+  github:
+    apiUrl: https://api.github.com
+  # Self-hosted model served by OpenShift AI / KServe (must be OpenAI-compatible,
+  # e.g. vLLM). baseUrl MUST end in /v1.
+  llm:
+    providerId: openshift-ai
+    baseUrl: http://my-model-predictor.code-reviewer.svc.cluster.local:8080/v1
+    modelId: your-model-id
+
+# Secrets. For a quick demo you can set these inline (createSecret: true).
+# For anything real, create the Secret out-of-band (e.g. External Secrets /
+# Sealed Secrets) and set createSecret: false with secretName pointing to it.
+secrets:
+  createSecret: true
+  secretName: ""        # defaults to <fullname>-secrets when empty
+  githubToken: ""       # PAT or GitHub App token with repo + PR comment scope
+  githubWebhookSecret: ""  # shared secret configured on the GitHub webhook
+  llmApiKey: "sk-no-key-required"  # placeholder is fine if the model needs no auth
+
+# OpenShift Route to expose the webhook listener to GitHub.
+route:
+  enabled: true
+  host: ""              # leave empty to let OpenShift assign one
+  tls:
+    enabled: true
+    termination: edge
+
+serviceAccount:
+  name: code-reviewer

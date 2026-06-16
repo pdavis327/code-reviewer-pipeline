@@ -1,0 +1,22 @@
+code-reviewer-pipeline deployed.
+
+1. Webhook endpoint (point your GitHub webhook here, content-type application/json):
+{{- if .Values.route.enabled }}
+   https://<route-host>/webhook/github
+
+   Get the host with:
+     oc get route {{ include "crp.fullname" . }}-listener -o jsonpath='{.spec.host}'
+{{- else }}
+   Route disabled. Expose the Service "{{ include "crp.fullname" . }}-listener" yourself.
+{{- end }}
+
+2. Configure the GitHub webhook:
+   - Event: "Pull requests" (and "Pushes" if config.handlePushEvents=true)
+   - Secret: must match secrets.githubWebhookSecret
+
+3. Self-hosted model in use:
+   provider={{ .Values.config.llm.providerId }} baseUrl={{ .Values.config.llm.baseUrl }} model={{ .Values.config.llm.modelId }}
+
+4. Watch a review run:
+     oc get jobs -l app=opencode-worker -w
+     oc logs -f job/<job-name>
