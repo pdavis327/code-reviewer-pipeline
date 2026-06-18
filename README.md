@@ -154,30 +154,88 @@ A `last_response.code` of `200`–`204` means delivery works. If you see a TLS
 error (possible on sandbox clusters with a self-signed ingress cert), recreate
 the hook with `config[insecure_ssl]=1`.
 
-## Run the demo
+## Demo workflow
 
-Open a pull request and the review posts itself as a comment.
+### First-time setup (once per cluster)
+
+Follow the [Deploy](#deploy) steps. Once the listener pod is running and the
+GitHub webhook is active, no further setup is needed. The pipeline is
+self-managing:
+
+- Finished Jobs **auto-delete** after 1 hour — the namespace stays clean.
+- Review comments are **idempotent** — re-running on the same PR updates the
+  existing comment rather than adding a new one.
+- There is no state to reset between demos.
+
+### Running the demo live
+
+Each time you want to show a fresh review, create a new branch and open a PR.
+The webhook fires automatically the moment the PR is opened.
 
 ```bash
-git checkout -b demo/live-review
+# 1. Create a new demo branch (increment the suffix each time)
+DEMO_BRANCH=demo/review-$(date +%Y%m%d)
+git checkout main && git pull origin main
+git checkout -b $DEMO_BRANCH
+
+# 2. Add the buggy fixture (the file with planted issues)
 mkdir -p services
-git show main:sample/payment_service.py > services/checkout.py   # the buggy fixture
+git show main:sample/payment_service.py > services/checkout.py
 git add services/checkout.py
 git commit -m "Add checkout service"
-git push -u origin demo/live-review
-gh pr create --fill --base main --head demo/live-review --title "Add checkout service"
+git push -u origin $DEMO_BRANCH
+
+# 3. Open the PR — this fires the webhook immediately
+gh pr create --fill --base main --head $DEMO_BRANCH \
+  --title "Add checkout service"
 ```
 
-Watch it happen:
+Watch the Job appear on the cluster (takes ~5–10 seconds):
 
 ```bash
-oc get jobs -n code-reviewer -w          # an opencode-review-... Job fires
-gh pr view demo/live-review --comments   # the review appears on the PR
+oc get jobs -n code-reviewer -w
 ```
 
-Push another commit to the same branch to see it re-review and **update the same
-comment** in place. `sample/README.md` lists the planted issues so you can narrate
-what the reviewer should catch.
+Once the Job completes (~60–90 seconds), open the PR in the browser:
+
+```bash
+gh pr view $DEMO_BRANCH --web
+```
+
+You should see two things on the PR:
+- A **summary comment** with Summary / Findings / Verdict
+- A **PR review** with inline **"Commit suggestion"** buttons on specific lines
+
+### Show the re-review (the "it updates in place" moment)
+
+Push another commit to the same branch — GitHub fires a `synchronize` event and
+the pipeline reviews again, updating the existing comment rather than creating a
+new one:
+
+```bash
+echo "# updated" >> services/checkout.py
+git commit -am "Minor update"
+git push
+# watch oc get jobs -n code-reviewer -w for a second Job
+```
+
+### Narrating the findings
+
+`sample/README.md` has a cheat sheet of the 13 planted issues mapped to file and
+line number — use it to walk the audience through what the reviewer caught and
+why each finding matters.
+
+### Cleanup after the demo
+
+Branches and PRs are just normal GitHub hygiene — close/delete them whenever:
+
+```bash
+gh pr close $DEMO_BRANCH
+git push origin --delete $DEMO_BRANCH
+git branch -d $DEMO_BRANCH
+```
+
+Nothing on the cluster needs cleaning up — Jobs self-delete after an hour.
 
 ## Value for Red Hat customers
 
