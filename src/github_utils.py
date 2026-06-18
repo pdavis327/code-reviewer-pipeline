@@ -113,7 +113,7 @@ def post_pr_review(
 
         body = f"```suggestion\n{code}\n```"
         if note:
-            body += f"\n\n{note}"
+            body = f"{note}\n\n" + body
 
         entry = {"path": path, "line": int(line), "body": body, "side": "RIGHT"}
         if start_line and int(start_line) != int(line):
