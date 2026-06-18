@@ -70,3 +70,73 @@ def upsert_pr_comment(
 
     resp.raise_for_status()
     logger.info("Posted review to %s PR #%s (status %s).", repository, pr_number, resp.status_code)
+
+
+def post_pr_review(
+    api_url: str,
+    repository: str,
+    pr_number: int,
+    token: str,
+    suggestions: list[dict],
+    timeout: float = 30.0,
+) -> int:
+    """Post a GitHub PR review containing inline fix suggestions.
+
+    Each item in ``suggestions`` must have:
+      - ``path``       (str)  file path relative to repo root
+      - ``line``       (int)  line number in the file (as it appears in the diff)
+      - ``suggestion`` (str)  replacement code (no leading/trailing newlines)
+      - ``comment``    (str)  one-sentence explanation
+
+    Items with missing or obviously invalid fields are skipped so a single bad
+    suggestion can't prevent the rest from being posted.  Returns the number of
+    comments successfully included in the review.
+    """
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    url = f"{api_url.rstrip('/')}/repos/{repository}/pulls/{pr_number}/reviews"
+
+    comments = []
+    for s in suggestions:
+        path = s.get("path", "").strip()
+        line = s.get("line")
+        code = s.get("suggestion", "").strip()
+        note = s.get("comment", "").strip()
+        start_line = s.get("start_line")
+
+        if not path or not line or not code:
+            logger.debug("Skipping suggestion with missing fields: %s", s)
+            continue
+
+        body = f"```suggestion\n{code}\n```"
+        if note:
+            body += f"\n\n{note}"
+
+        entry = {"path": path, "line": int(line), "body": body, "side": "RIGHT"}
+        if start_line and int(start_line) != int(line):
+            entry["start_line"] = int(start_line)
+            entry["start_side"] = "RIGHT"
+        comments.append(entry)
+
+    if not comments:
+        logger.info("No valid suggestions to post as inline review.")
+        return 0
+
+    payload = {
+        "body": f"opencode found {len(comments)} inline fix suggestion(s).",
+        "event": "COMMENT",
+        "comments": comments,
+    }
+
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.post(url, headers=headers, json=payload)
+
+    resp.raise_for_status()
+    logger.info(
+        "Posted PR review with %d suggestion(s) to %s PR #%s.",
+        len(comments), repository, pr_number,
+    )
+    return len(comments)

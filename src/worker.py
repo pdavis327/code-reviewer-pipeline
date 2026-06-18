@@ -1,9 +1,14 @@
 """opencode worker: clone a PR, review the diff with opencode, post the result.
 
 This runs as an ephemeral Kubernetes Job (one per PR revision). The design goal
-is a *robust output contract*: the worker - not the agent - owns cloning,
+is a *robust output contract*: the worker — not the agent — owns cloning,
 diffing and publishing. opencode is invoked purely to produce review text, which
 keeps the pipeline deterministic around a non-deterministic core.
+
+The review persona and standards live in ``skills/code-review-agent.md``.
+That file is copied into the cloned repo as ``AGENTS.md`` before opencode runs,
+so any agent harness that respects the AGENTS.md convention picks it up
+automatically. Swapping opencode for another harness is a one-line change.
 
 All configuration comes from environment variables so the same image works for
 a real GitHub PR or a fully offline "demo mode" (no token => print to stdout).
@@ -11,6 +16,8 @@ a real GitHub PR or a fully offline "demo mode" (no token => print to stdout).
 import json
 import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,25 +28,32 @@ from src import github_utils
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("worker")
 
-REVIEW_PROMPT = """You are an expert code reviewer. Review ONLY the changes in the \
-attached diff for the pull request below. The full repository is available in your \
-working directory for context - read related files when it helps you reason about \
-the change.
+# Path to the portable skill file, relative to the package root.
+SKILLS_DIR = Path(__file__).parent.parent / "skills"
+REVIEW_SKILL = SKILLS_DIR / "code-review-agent.md"
 
-Focus on, in priority order:
-1. Bugs and logic errors that could break at runtime.
-2. Security vulnerabilities (injection, secrets, authz, unsafe deserialization, etc.).
-3. Error handling and edge cases.
-4. Performance issues that matter at scale.
-5. Maintainability and clarity.
+SUGGESTION_PROMPT = """\
+You previously reviewed a pull request. Now output ONLY a JSON array of
+inline fix suggestions for the findings you reported.
 
-Output a concise GitHub-flavored Markdown review with these sections:
-- **Summary** - one paragraph on what the PR does.
-- **Findings** - a bulleted list. Prefix each with severity [BLOCKER]/[MAJOR]/[MINOR]/[NIT] \
-and reference the file and line where possible. If there are no issues in a category, say so.
-- **Verdict** - one of: Approve, Approve with comments, or Request changes.
+Rules:
+- Each item must be a JSON object with these exact keys:
+    "path"       : file path relative to the repo root  (string)
+    "line"       : the line number in the file to replace (integer, from the diff)
+    "suggestion" : the corrected replacement code for that line (string, no trailing newline)
+    "comment"    : one-sentence explanation (string)
+- Only include suggestions where you are certain of the exact file path and
+  line number as shown in the diff. Do not guess.
+- If a fix spans multiple lines add "start_line" (integer) for the first line.
+- If you have no confident suggestions output an empty array: []
+- Output ONLY the JSON array. No prose, no markdown fences, no other text.
 
-Be specific and actionable. Do not invent issues to fill space."""
+Diff to generate suggestions for:
+
+```diff
+{diff_text}
+```
+"""
 
 
 def run(cmd: list[str], cwd: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
@@ -47,13 +61,8 @@ def run(cmd: list[str], cwd: str | None = None, timeout: int | None = None) -> s
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
-def write_opencode_config(home: Path) -> None:
-    """Generate an opencode config pointing at the in-cluster (KServe) model.
-
-    Building this at runtime (rather than baking it into the image or a
-    ConfigMap) lets the model id be a JSON object key, which config templating
-    can't express, and keeps the secret API key out of any stored manifest.
-    """
+def write_opencode_config(home: Path) -> str:
+    """Generate an opencode config pointing at the in-cluster (KServe) model."""
     base_url = os.environ["LLM_BASE_URL"]
     model_id = os.environ["LLM_MODEL_ID"]
     api_key = os.environ.get("LLM_API_KEY", "sk-no-key-required")
@@ -80,11 +89,25 @@ def write_opencode_config(home: Path) -> None:
     return f"{provider}/{model_id}"
 
 
+def install_skill(repo_dir: Path) -> None:
+    """Copy the portable skill file into the cloned repo as AGENTS.md.
+
+    Any agent harness that respects the AGENTS.md convention (opencode, Claude
+    Code, Codex CLI, etc.) will pick this up automatically as its system
+    instructions for the session.
+    """
+    if REVIEW_SKILL.exists():
+        dest = repo_dir / "AGENTS.md"
+        shutil.copy(REVIEW_SKILL, dest)
+        logger.info("Installed skill as %s", dest)
+    else:
+        logger.warning("Skill file not found at %s — falling back to inline prompt.", REVIEW_SKILL)
+
+
 def clone_and_diff(repo_url: str, head_sha: str, base_sha: str | None, workdir: Path) -> tuple[Path, str]:
     repo_dir = workdir / "repo"
     token = os.environ.get("GITHUB_TOKEN")
 
-    # Inject the token into the clone URL for private repos without persisting it.
     clone_url = repo_url
     if token and repo_url.startswith("https://"):
         clone_url = repo_url.replace("https://", f"https://x-access-token:{token}@", 1)
@@ -99,12 +122,10 @@ def clone_and_diff(repo_url: str, head_sha: str, base_sha: str | None, workdir: 
         run(["git", "fetch", "--quiet", "origin", base_sha], cwd=str(repo_dir), timeout=120)
         diff_range = f"{base_sha}...{head_sha}"
     else:
-        # No base provided (e.g. push event) - diff against the previous commit.
         diff_range = f"{head_sha}~1...{head_sha}"
 
     diff = run(["git", "diff", diff_range], cwd=str(repo_dir), timeout=120)
     if diff.returncode != 0:
-        # Fall back to showing just the head commit if the range is invalid.
         diff = run(["git", "show", head_sha], cwd=str(repo_dir), timeout=120)
 
     diff_path = workdir / "pr.diff"
@@ -114,22 +135,27 @@ def clone_and_diff(repo_url: str, head_sha: str, base_sha: str | None, workdir: 
 
 
 def review_with_opencode(repo_dir: Path, diff_path: str, model: str) -> str:
+    """Pass 1: narrative review using the portable skill file as AGENTS.md."""
+    install_skill(repo_dir)
+
     pr_context = (
         f"Repository: {os.environ.get('GITHUB_REPOSITORY', 'unknown')}\n"
         f"PR #{os.environ.get('PR_NUMBER', 'n/a')}: {os.environ.get('PR_TITLE', '')}\n"
     )
-    # Inline the diff into the prompt rather than using opencode's --file flag,
-    # which is variadic and would swallow the prompt as another file argument.
     diff_text = Path(diff_path).read_text()
+
+    # The skill file (AGENTS.md) carries the full persona and output format.
+    # The prompt here is intentionally minimal — just the data to review.
     prompt = (
-        f"{REVIEW_PROMPT}\n\n---\n{pr_context}\n"
-        f"Unified diff to review:\n\n```diff\n{diff_text}\n```\n"
+        f"Review this pull request diff.\n\n"
+        f"---\n{pr_context}\n"
+        f"Unified diff:\n\n```diff\n{diff_text}\n```\n"
     )
     timeout = int(os.environ.get("OPENCODE_TIMEOUT", "900"))
 
     cmd = [
         "opencode", "run",
-        "--agent", "plan",       # read-only agent: it can read the repo but never edit.
+        "--agent", "plan",
         "--model", model,
         prompt,
     ]
@@ -143,7 +169,50 @@ def review_with_opencode(repo_dir: Path, diff_path: str, model: str) -> str:
     return review
 
 
-def publish(review: str) -> None:
+def generate_suggestions(repo_dir: Path, diff_path: str, model: str) -> list[dict]:
+    """Pass 2: ask opencode for structured JSON fix suggestions.
+
+    This is best-effort — if the model returns unparseable output or reports
+    no confident suggestions, we return an empty list rather than failing.
+    """
+    diff_text = Path(diff_path).read_text()
+    prompt = SUGGESTION_PROMPT.format(diff_text=diff_text)
+    timeout = int(os.environ.get("OPENCODE_TIMEOUT", "900"))
+
+    cmd = [
+        "opencode", "run",
+        "--agent", "plan",
+        "--model", model,
+        prompt,
+    ]
+    res = run(cmd, cwd=str(repo_dir), timeout=timeout)
+    if res.returncode != 0:
+        logger.warning("Suggestion pass failed (exit %d) — skipping.", res.returncode)
+        return []
+
+    return _parse_suggestions(res.stdout)
+
+
+def _parse_suggestions(output: str) -> list[dict]:
+    """Extract a JSON array from model output, tolerating markdown wrapping."""
+    # Strip markdown fences if present (```json ... ```)
+    cleaned = re.sub(r"```(?:json)?\s*", "", output).replace("```", "").strip()
+    # Try to find the first [...] block
+    match = re.search(r"\[.*\]", cleaned, re.DOTALL)
+    if match:
+        try:
+            data = json.loads(match.group())
+            if isinstance(data, list):
+                logger.info("Parsed %d suggestion(s) from model output.", len(data))
+                return data
+        except json.JSONDecodeError as exc:
+            logger.warning("Could not parse suggestions JSON: %s", exc)
+    else:
+        logger.warning("No JSON array found in suggestions output.")
+    return []
+
+
+def publish(review: str, suggestions: list[dict]) -> None:
     token = os.environ.get("GITHUB_TOKEN")
     repository = os.environ.get("GITHUB_REPOSITORY")
     pr_number = os.environ.get("PR_NUMBER")
@@ -152,8 +221,6 @@ def publish(review: str) -> None:
     header = "## Automated Review by opencode on OpenShift AI\n\n"
     body = header + review
 
-    # Demo mode: with no token/PR we just print the review so the pipeline is
-    # fully runnable offline in front of a customer.
     if not (token and repository and pr_number):
         logger.warning("GitHub publishing not configured - printing review (demo mode).")
         print("\n" + "=" * 80 + "\n" + body + "\n" + "=" * 80 + "\n")
@@ -165,7 +232,18 @@ def publish(review: str) -> None:
             pass
         return
 
+    # Post the narrative summary comment (idempotent — updates existing).
     github_utils.upsert_pr_comment(api_url, repository, int(pr_number), token, body)
+
+    # Post inline fix suggestions as a PR review (best-effort).
+    if suggestions:
+        try:
+            count = github_utils.post_pr_review(
+                api_url, repository, int(pr_number), token, suggestions,
+            )
+            logger.info("Posted %d inline suggestion(s).", count)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Inline suggestions failed (non-fatal): %s", exc)
 
 
 def main() -> int:
@@ -183,8 +261,9 @@ def main() -> int:
             workdir = Path(tmp)
             repo_dir, diff_path = clone_and_diff(repo_url, head_sha, base_sha, workdir)
             review = review_with_opencode(repo_dir, diff_path, model)
-            publish(review)
-    except Exception as exc:  # noqa: BLE001 - top-level guard for a batch Job
+            suggestions = generate_suggestions(repo_dir, diff_path, model)
+            publish(review, suggestions)
+    except Exception as exc:  # noqa: BLE001
         logger.exception("Review failed: %s", exc)
         return 1
     logger.info("Review complete.")

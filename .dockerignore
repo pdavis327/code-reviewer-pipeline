@@ -3,7 +3,6 @@
 *.md
 chart/
 scripts/
-Makefile
 __pycache__/
 *.pyc
 .venv/

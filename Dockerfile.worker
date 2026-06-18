@@ -20,6 +20,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 WORKDIR /app
 COPY src/ ./src/
+COPY skills/ ./skills/
 
 # OpenShift runs containers with an arbitrary non-root UID that belongs to the
 # root group (GID 0). Point HOME/XDG at a group-writable dir so opencode can
