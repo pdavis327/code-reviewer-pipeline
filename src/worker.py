@@ -56,8 +56,16 @@ Diff to generate suggestions for:
 """
 
 
+def _redact_cmd(cmd: list[str]) -> str:
+    """Redact credentials embedded in command args (e.g. git clone URLs)."""
+    text = " ".join(cmd)
+    text = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@", text)
+    text = re.sub(r"(github_pat_|ghp_|gho_|ghu_|ghs_)[A-Za-z0-9_]+", r"\1***", text)
+    return text
+
+
 def run(cmd: list[str], cwd: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
-    logger.info("$ %s", " ".join(cmd))
+    logger.info("$ %s", _redact_cmd(cmd))
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
@@ -237,6 +245,10 @@ def publish(review: str, suggestions: list[dict]) -> None:
 
     # Post inline fix suggestions as a PR review (best-effort).
     if suggestions:
+        logger.info(
+            "Suggestion targets: %s",
+            ", ".join(f"{s.get('path')}:{s.get('line')}" for s in suggestions),
+        )
         try:
             count = github_utils.post_pr_review(
                 api_url, repository, int(pr_number), token, suggestions,
