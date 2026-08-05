@@ -79,3 +79,4 @@ def process_refund(db_path, user_id, amount):
 def run_promo_code(code):
     # Planted issue: eval on user-controlled input -> remote code execution.
     return eval(code)
+
