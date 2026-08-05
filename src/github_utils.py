@@ -72,6 +72,82 @@ def upsert_pr_comment(
     logger.info("Posted review to %s PR #%s (status %s).", repository, pr_number, resp.status_code)
 
 
+def _normalize_path(path: str) -> str:
+    """Strip common model mistakes from a file path (leading slash, a|/b| prefixes)."""
+    path = path.strip().lstrip("/")
+    if path.startswith("a/") or path.startswith("b/"):
+        path = path[2:]
+    # Absolute workdir paths from the clone, e.g. /tmp/review_xxx/repo/services/foo.py
+    for marker in ("/repo/", "/workspace/", "/app/"):
+        if marker in f"/{path}":
+            path = f"/{path}".split(marker, 1)[1]
+            break
+    return path
+
+
+def _build_review_comments(suggestions: list[dict]) -> list[dict]:
+    """Convert model suggestion dicts into GitHub review-comment payloads.
+
+    Skips entries with missing/invalid fields so one bad suggestion can't poison
+    the whole batch. GitHub requires ``start_line <= line`` for multi-line
+    comments; inverted ranges are dropped down to a single-line comment.
+    """
+    comments = []
+    for s in suggestions:
+        path = _normalize_path(s.get("path", ""))
+        line = s.get("line")
+        code = s.get("suggestion", "").strip()
+        note = s.get("comment", "").strip()
+        start_line = s.get("start_line")
+
+        if not path or line is None or not code:
+            logger.warning("Skipping suggestion with missing fields: %s", s)
+            continue
+
+        try:
+            line_n = int(line)
+        except (TypeError, ValueError):
+            logger.warning("Skipping suggestion with non-integer line: %s", s)
+            continue
+
+        if line_n < 1:
+            logger.warning("Skipping suggestion with invalid line %s: %s", line_n, s)
+            continue
+
+        body = f"```suggestion\n{code}\n```"
+        if note:
+            body = f"{note}\n\n" + body
+
+        entry: dict = {"path": path, "line": line_n, "body": body, "side": "RIGHT"}
+        if start_line is not None:
+            try:
+                start_n = int(start_line)
+            except (TypeError, ValueError):
+                start_n = None
+            # GitHub requires start_line < line for a multi-line range.
+            if start_n is not None and 1 <= start_n < line_n:
+                entry["start_line"] = start_n
+                entry["start_side"] = "RIGHT"
+            elif start_n is not None and start_n != line_n:
+                logger.warning(
+                    "Dropping invalid start_line=%s (line=%s) for %s — posting as single-line.",
+                    start_n, line_n, path,
+                )
+        comments.append(entry)
+    return comments
+
+
+def _post_review(
+    client: httpx.Client,
+    url: str,
+    headers: dict,
+    comments: list[dict],
+    summary: str,
+) -> httpx.Response:
+    payload = {"body": summary, "event": "COMMENT", "comments": comments}
+    return client.post(url, headers=headers, json=payload)
+
+
 def post_pr_review(
     api_url: str,
     repository: str,
@@ -88,9 +164,10 @@ def post_pr_review(
       - ``suggestion`` (str)  replacement code (no leading/trailing newlines)
       - ``comment``    (str)  one-sentence explanation
 
-    Items with missing or obviously invalid fields are skipped so a single bad
-    suggestion can't prevent the rest from being posted.  Returns the number of
-    comments successfully included in the review.
+    Posts all comments in one review first. If GitHub rejects the batch (common
+    when one comment has a line outside the diff), falls back to posting each
+    suggestion as its own review so valid ones still land. Returns the number of
+    comments successfully posted.
     """
     headers = {
         "Authorization": f"Bearer {token}",
@@ -99,44 +176,49 @@ def post_pr_review(
     }
     url = f"{api_url.rstrip('/')}/repos/{repository}/pulls/{pr_number}/reviews"
 
-    comments = []
-    for s in suggestions:
-        path = s.get("path", "").strip()
-        line = s.get("line")
-        code = s.get("suggestion", "").strip()
-        note = s.get("comment", "").strip()
-        start_line = s.get("start_line")
-
-        if not path or not line or not code:
-            logger.debug("Skipping suggestion with missing fields: %s", s)
-            continue
-
-        body = f"```suggestion\n{code}\n```"
-        if note:
-            body = f"{note}\n\n" + body
-
-        entry = {"path": path, "line": int(line), "body": body, "side": "RIGHT"}
-        if start_line and int(start_line) != int(line):
-            entry["start_line"] = int(start_line)
-            entry["start_side"] = "RIGHT"
-        comments.append(entry)
-
+    comments = _build_review_comments(suggestions)
     if not comments:
         logger.info("No valid suggestions to post as inline review.")
         return 0
 
-    payload = {
-        "body": f"opencode found {len(comments)} inline fix suggestion(s).",
-        "event": "COMMENT",
-        "comments": comments,
-    }
-
     with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, headers=headers, json=payload)
+        resp = _post_review(
+            client, url, headers, comments,
+            f"opencode found {len(comments)} inline fix suggestion(s).",
+        )
+        if resp.is_success:
+            logger.info(
+                "Posted PR review with %d suggestion(s) to %s PR #%s.",
+                len(comments), repository, pr_number,
+            )
+            return len(comments)
 
-    resp.raise_for_status()
+        logger.warning(
+            "Batch review failed (%s): %s — retrying suggestions individually.",
+            resp.status_code, resp.text,
+        )
+
+        posted = 0
+        for i, comment in enumerate(comments, start=1):
+            one = _post_review(
+                client, url, headers, [comment],
+                f"opencode inline fix suggestion ({i}/{len(comments)}).",
+            )
+            if one.is_success:
+                posted += 1
+                logger.info(
+                    "Posted individual suggestion %d/%d on %s:%s.",
+                    i, len(comments), comment["path"], comment["line"],
+                )
+            else:
+                logger.warning(
+                    "Skipping suggestion %d/%d on %s:%s — GitHub %s: %s",
+                    i, len(comments), comment["path"], comment.get("line"),
+                    one.status_code, one.text,
+                )
+
     logger.info(
-        "Posted PR review with %d suggestion(s) to %s PR #%s.",
-        len(comments), repository, pr_number,
+        "Posted %d/%d inline suggestion(s) to %s PR #%s.",
+        posted, len(comments), repository, pr_number,
     )
-    return len(comments)
+    return posted
